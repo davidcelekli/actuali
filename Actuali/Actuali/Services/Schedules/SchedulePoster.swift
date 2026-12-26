@@ -13,6 +13,39 @@ protocol SchedulePostingActions: Sendable {
     func advanceScheduleNextDate(nextDateRowId: String, newNextDate: Int, baseNextDateTs: Int64?) async throws
 }
 
+extension SchedulePostingActions {
+    /// Move a paid recurring schedule that doesn't post by itself on to its
+    /// first date from `today` on. Port of loot-core `advanceSchedulesService`'s
+    /// paid branch (`setNextDate` without `advance`): other missed dates are
+    /// passed over, and a date that is due today stays until tomorrow.
+    func advanceIfPaid(_ schedule: Schedule, in database: BudgetDatabase, today: DayDate) async throws {
+        guard schedule.nextDate < today, case .recurring(let config) = schedule.dateCondition else { return }
+
+        // The Paid badge's early-payment window, unless it reaches back to an
+        // earlier occurrence, whose payment must not count for this one.
+        let windowStart = ScheduleStatusCalculator.occurrenceMatchStartDate(
+            nextDate: schedule.nextDate, dateOp: nil, postsTransaction: false, frequency: config.frequency
+        )
+        let paidFrom = ScheduleRecurrence.nextOccurrence(config: config, onOrAfter: windowStart) == schedule.nextDate
+            ? windowStart
+            : schedule.nextDate
+        guard try database.hasTransaction(scheduleId: schedule.id, onOrAfter: paidFrom.yyyymmdd) else { return }
+
+        // An occurrence just past can still be ahead once moved off the
+        // weekend, so search from two days back (upstream `getNextDateFrom`).
+        let next = [-2, -1, 0]
+            .compactMap { ScheduleRecurrence.nextOccurrence(config: config, onOrAfter: today.adding(days: $0)) }
+            .filter { $0 >= today }
+            .min() ?? ScheduleRecurrence.nextOccurrence(config: config, onOrAfter: today)
+        guard let next, next > schedule.nextDate else { return }
+        try await advanceScheduleNextDate(
+            nextDateRowId: schedule.nextDateRowId,
+            newNextDate: next.yyyymmdd,
+            baseNextDateTs: schedule.baseNextDateTs
+        )
+    }
+}
+
 func scheduledTransfer(
     for transaction: Transaction,
     in database: BudgetDatabase
@@ -51,8 +84,8 @@ func scheduledTransfer(
     return (source: source, target: target)
 }
 
-/// Posts due automatic schedules and advances their next dates.
-/// Mirrors the posting half of loot-core `advanceSchedulesService`.
+/// Posts due automatic schedules and advances their next dates, and moves
+/// paid manual ones on. Mirrors loot-core `advanceSchedulesService`.
 ///
 /// Every write here lands on the user's real Actual server, so failure
 /// behavior is conservative throughout: a fetch error is a logged no-op, a
@@ -104,12 +137,14 @@ actor SchedulePoster {
         defer { isRunning = false }
 
         guard defaults.integer(forKey: gateKey(budgetId)) != today.yyyymmdd else { return 0 }
+        let postableIds: Set<String>
         let schedules: [Schedule]
         do {
-            schedules = try database.fetchPostableSchedules()
+            postableIds = try Set(database.fetchPostableSchedules().map(\.id))
+            schedules = try await database.fetchForecastSchedules()
         } catch {
             // No gate write: the next trigger (same day included) retries.
-            logger.error("fetchPostableSchedules failed - skipping pass: \(error, privacy: .public)")
+            logger.error("Fetching schedules failed - skipping pass: \(error, privacy: .public)")
             return 0
         }
 
@@ -117,7 +152,11 @@ actor SchedulePoster {
         var clean = true
         for schedule in schedules {
             do {
-                posted += try await process(schedule, today: today)
+                if postableIds.contains(schedule.id) {
+                    posted += try await process(schedule, today: today)
+                } else {
+                    try await actions.advanceIfPaid(schedule, in: database, today: today)
+                }
             } catch {
                 // NEVER abort the pass — other schedules must still post.
                 clean = false

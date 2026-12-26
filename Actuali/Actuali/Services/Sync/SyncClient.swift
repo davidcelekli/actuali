@@ -2185,16 +2185,16 @@ actor SyncClient {
         try await setScheduleNextDate(schedule, to: next, reset: false)
     }
 
-    /// Post a transaction for a schedule now. Port of loot-core
-    /// `postTransactionForSchedule`.
-    ///
-    /// Deliberately does NOT advance the next date — upstream leaves that to
-    /// the advance service, which will see the posted transaction through the
-    /// same dedup guard the auto-poster uses and move the schedule on.
-    func postScheduleTransaction(_ schedule: ScheduleSummary, today: Bool) async throws {
+    /// Post a transaction for a schedule now, then move the schedule on. Port
+    /// of loot-core `postTransactionForSchedule`.
+    func postScheduleTransaction(
+        _ schedule: ScheduleSummary,
+        today: Bool,
+        currentDay: DayDate = .today()
+    ) async throws {
         guard let accountId = schedule.accountId else { throw ScheduleWriteError.noAccount }
         guard let database else { throw SyncError.notConfigured }
-        let date = today ? DayDate.today() : (schedule.nextDate ?? DayDate.today())
+        let date = today ? currentDay : (schedule.nextDate ?? currentDay)
 
         var transaction = Transaction(
             id: UUID().uuidString.lowercased(),
@@ -2236,6 +2236,33 @@ actor SyncClient {
             }
         } else {
             try await createTransaction(transaction, applyRules: true)
+        }
+
+        // The transaction is saved, so an error here is only logged: showing
+        // it would invite a second post.
+        do {
+            try await advanceAfterPosting(schedule, in: database, today: currentDay)
+        } catch {
+            logger.error("Posted schedule failed to advance: \(error, privacy: .public)")
+        }
+    }
+
+    /// Posting before the due date pays that occurrence, so step to the one
+    /// after it, as upstream does. A past date follows the paid rule now
+    /// rather than at the poster's next daily pass. Finished schedules are
+    /// left for the web app to complete, as in `SchedulePoster`.
+    private func advanceAfterPosting(
+        _ schedule: ScheduleSummary, in database: BudgetDatabase, today: DayDate
+    ) async throws {
+        // Read again: a sync or an earlier tap may have moved it already.
+        guard let current = try await database.fetchForecastSchedules().first(where: { $0.id == schedule.id }),
+              current.nextDate == schedule.nextDate
+        else { return }
+
+        if current.nextDate > today, schedule.isRecurring {
+            try await skipScheduleNextDate(schedule)
+        } else if !schedule.postsTransaction {
+            try await advanceIfPaid(current, in: database, today: today)
         }
     }
 
